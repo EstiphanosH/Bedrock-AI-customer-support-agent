@@ -12,13 +12,18 @@ import argparse
 import asyncio
 import contextlib
 import io
+import inspect
 import json
 import logging
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
 import uuid
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import boto3
@@ -26,6 +31,7 @@ from bedrock_agentcore.memory import MemoryClient
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from bedrock_agentcore.tools.code_interpreter_client import code_session
 from mcp.client.streamable_http import streamable_http_client
+import playwright
 from strands import Agent, tool
 from strands.hooks import AfterInvocationEvent, HookProvider, HookRegistry, MessageAddedEvent
 from strands.models import BedrockModel
@@ -66,6 +72,35 @@ def _memory_client() -> MemoryClient:
 
 def _bedrock_runtime_client():
     return boto3.client("bedrock-agent-runtime", region_name=REGION)
+
+
+def _prepare_playwright_node() -> None:
+    """Run Playwright's bundled Node binary from writable storage with execute permission."""
+    if os.name == "nt":
+        return
+
+    source = Path(inspect.getfile(playwright)).resolve().parent / "driver" / "node"
+    if not source.is_file():
+        raise FileNotFoundError(f"Playwright Node executable not found: {source}")
+
+    destination_dir = Path(tempfile.gettempdir()) / "agentcore-playwright"
+    destination_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination = destination_dir / "node"
+
+    if not destination.is_file() or destination.stat().st_size != source.stat().st_size:
+        descriptor, temporary_name = tempfile.mkstemp(prefix="node-", dir=destination_dir)
+        try:
+            with os.fdopen(descriptor, "wb") as target, source.open("rb") as bundled:
+                shutil.copyfileobj(bundled, target)
+            os.chmod(temporary_name, 0o755)
+            os.replace(temporary_name, destination)
+        finally:
+            if os.path.exists(temporary_name):
+                os.unlink(temporary_name)
+    else:
+        os.chmod(destination, destination.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(destination)
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +153,35 @@ def _message_role(message: Any) -> str:
     nested = _get(message, "message", default={})
     role = _get(nested, "role")
     return role.lower() if isinstance(role, str) else ""
+
+
+def _is_plain_text_message(message: Any) -> bool:
+    content = _get(message, "content", default=[])
+    if isinstance(content, str):
+        return bool(content.strip())
+    if not isinstance(content, (list, tuple)):
+        return False
+
+    for block in content:
+        if isinstance(block, str) and block.strip():
+            return True
+        if isinstance(block, Mapping):
+            if any(
+                key in block
+                for key in (
+                    "toolUse",
+                    "toolResult",
+                    "tool_use",
+                    "tool_result",
+                    "image",
+                    "document",
+                    "video",
+                )
+            ):
+                continue
+            if isinstance(block.get("text"), str) and block["text"].strip():
+                return True
+    return False
 
 
 def _extract_response_text(response: Any) -> str:
@@ -280,6 +344,7 @@ class MemoryHook(HookProvider):
         self.session_id = session_id
         self.memory_client = memory_client
         self.memory_id = memory_id
+        self._last_user_query = ""
         try:
             self.namespaces = get_namespaces(memory_client, memory_id)
         except Exception:
@@ -301,6 +366,7 @@ class MemoryHook(HookProvider):
         query = _message_text(message)
         if not query:
             return
+        self._last_user_query = query
 
         retrieved: list[str] = []
         for strategy_type, template in self.namespaces.items():
@@ -354,13 +420,15 @@ class MemoryHook(HookProvider):
 
         for message in reversed(messages):
             role = _message_role(message)
+            if role not in ("user", "assistant") or not _is_plain_text_message(message):
+                continue
             text = _message_text(message)
             if not text:
                 continue
             if not assistant_response and role == "assistant":
                 assistant_response = text
             elif not customer_query and role == "user":
-                customer_query = text
+                customer_query = self._last_user_query or text
             if customer_query and assistant_response:
                 break
 
@@ -375,8 +443,16 @@ class MemoryHook(HookProvider):
                 session_id=self.session_id,
                 messages=[(customer_query, "USER"), (assistant_response, "ASSISTANT")],
             )
-        except Exception:
-            logger.exception("Unable to save customer-support interaction")
+        except Exception as exc:
+            if "AccessDeniedException" in str(exc) or "not authorized to perform" in str(exc):
+                logger.error(
+                    "AgentCore Memory denied CreateEvent. Grant bedrock-agentcore:CreateEvent "
+                    "on memory %s to the runtime execution role.",
+                    self.memory_id,
+                    exc_info=True,
+                )
+            else:
+                logger.exception("Unable to save customer-support interaction")
 
     def register_hooks(self, registry: HookRegistry) -> None:
         registry.add_callback(MessageAddedEvent, self.retrieve_customer_context)
@@ -460,6 +536,7 @@ product_category = {json.dumps(category)}
 earn_rates = {{"standard": 1, "device": 2, "fresh": 5}}
 tier_rates = {{"Silver": 0.00, "Gold": 0.10, "Platinum": 0.15}}
 tier_rate = tier_rates.get(tier, 0.0)
+tier_discount_pct = tier_rate * 100
 earn_rate = earn_rates.get(product_category, earn_rates["standard"])
 redeemable_points = max(0, loyalty_points)
 points_redeemed = min(
@@ -478,7 +555,7 @@ result = {{
     "points_redeemed": points_redeemed,
     "points_discount": round(points_discount, 2),
     "tier": tier,
-    "tier_discount_rate": tier_rate,
+    "tier_discount_pct": tier_discount_pct,
     "tier_discount": round(tier_discount, 2),
     "final_total": round(final_total, 2),
     "total_savings": round(total_savings, 2),
@@ -510,10 +587,16 @@ print(json.dumps(result))
         return json.dumps(
             {
                 "calculation": "tier_discount_fallback",
+                "order_total": round(subtotal, 2),
+                "points_redeemed": 0,
+                "points_discount": 0.0,
                 "tier": normalized_tier,
-                "tier_discount_rate": rate,
+                "tier_discount_pct": rate * 100,
                 "tier_discount": round(discount, 2),
                 "final_total": round(max(0.0, subtotal - discount), 2),
+                "total_savings": round(discount, 2),
+                "points_earned": 0,
+                "remaining_points": points,
                 "note": "Points redemption and points accrual were not calculated.",
             }
         )
@@ -612,6 +695,7 @@ async def invoke(payload: dict[str, Any], context: Any = None) -> str:
             memory_client=_memory_client(),
             memory_id=MEMORY_ID,
         )
+        _prepare_playwright_node()
         browser = AgentCoreBrowser(region=REGION)
         tools: list[Any] = [search_knowledge_base, calculate_loyalty_discount, browser.browser]
 
