@@ -267,6 +267,16 @@ uv run setup_permissions.py
 This grants the agent access to your KB, memory and browser. Rerun it if you
 change your resource IDs or execution role.
 
+Customer-specific memory and Gateway tools are disabled unless trusted ASGI
+authentication middleware validates the caller and adds
+`request.scope["customer_auth"]` with `authenticated: true`, `sub`, and
+`customer_id`. Never populate these values from the request payload or an
+unverified header. Enable `ENABLE_CUSTOMER_GATEWAY_TOOLS=true` only after the
+Gateway targets enforce customer ownership. Browser access is disabled by
+default; enable `ENABLE_BROWSER=true` only with a restricted AgentCore network
+policy. Refund initiation is separately disabled by default; enable
+`ENABLE_REFUND_INITIATION=true` only after the refund flow is authorized.
+
 Wait briefly for the policy to take effect, then invoke the deployed agent:
 
 ```bash

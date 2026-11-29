@@ -1,0 +1,40 @@
+{
+    "projects": [
+        {
+            "name": "bedrock-agentcore-customersupportagent-builder",
+            "arn": "arn:aws:codebuild:us-east-1:167790726011:project/bedrock-agentcore-customersupportagent-builder",
+            "source": {
+                "type": "S3",
+                "location": "bedrock-agentcore-codebuild-sources-167790726011-us-east-1/customersupportagent/source.zip",
+                "buildspec": "\nversion: 0.2\nphases:\n  build:\n    commands:\n      - echo \"Starting parallel Docker build and ECR authentication...\"\n      - |\n        docker build -t bedrock-agentcore-arm64 . &\n        BUILD_PID=$!\n        aws ecr get-login-password --region $AWS_DEFAULT_REGION | \\\n        docker login --username AWS --password-stdin 167790726011.dkr.ecr.us-east-1.amazonaws.com/bedrock-agentcore-customersupportagent &\n        AUTH_PID=$!\n        echo \"Waiting for Docker build to complete...\"\n        wait $BUILD_PID\n        if [ $? -ne 0 ]; then\n          echo \"Docker build failed\"\n          exit 1\n        fi\n        echo \"Waiting for ECR authentication to complete...\"\n        wait $AUTH_PID\n        if [ $? -ne 0 ]; then\n          echo \"ECR authentication failed\"\n          exit 1\n        fi\n        echo \"Both build and auth completed successfully\"\n      - echo \"Tagging image with version 20261128-123436-975...\"\n      - \"docker tag bedrock-agentcore-arm64:latest 167790726011.dkr.ecr.us-east-1.amazonaws.com/bedrock-agentcore-customersupportagent:20261128-123436-975\"\n  post_build:\n    commands:\n      - echo \"Pushing versioned image to ECR...\"\n      - \"docker push 167790726011.dkr.ecr.us-east-1.amazonaws.com/bedrock-agentcore-customersupportagent:20261128-123436-975\"\n      - echo \"Build completed at $(date)\"\n",
+                "insecureSsl": false
+            },
+            "artifacts": {
+                "type": "NO_ARTIFACTS"
+            },
+            "cache": {
+                "type": "NO_CACHE"
+            },
+            "environment": {
+                "type": "ARM_CONTAINER",
+                "image": "aws/codebuild/amazonlinux2-aarch64-standard:3.0",
+                "computeType": "BUILD_GENERAL1_MEDIUM",
+                "environmentVariables": [],
+                "privilegedMode": true,
+                "imagePullCredentialsType": "CODEBUILD"
+            },
+            "serviceRole": "arn:aws:iam::167790726011:role/AmazonBedrockAgentCoreSDKCodeBuild-us-east-1-2c15d07c6e",
+            "timeoutInMinutes": 60,
+            "queuedTimeoutInMinutes": 480,
+            "encryptionKey": "arn:aws:kms:us-east-1:167790726011:alias/aws/s3",
+            "tags": [],
+            "created": "2026-11-28T15:13:32.189000+03:00",
+            "lastModified": "2026-11-28T15:44:18.948000+03:00",
+            "badge": {
+                "badgeEnabled": false
+            },
+            "projectVisibility": "PRIVATE"
+        }
+    ],
+    "projectsNotFound": []
+}
